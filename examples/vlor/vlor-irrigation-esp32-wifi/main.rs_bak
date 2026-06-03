@@ -1,0 +1,937 @@
+//! Embassy MQTT 最小示例
+//!
+//! 只使用原示例的包，实现MQTT连接和基本消息收发
+
+#![no_std]
+#![no_main]
+
+mod mqtt_client;
+
+use core::net::Ipv4Addr;
+
+use embassy_executor::Spawner;
+use embassy_net::{Config, Runner, StackResources, tcp::TcpSocket};
+use embassy_net::tcp::Error;
+use embassy_time::{Duration, Timer};
+use embedded_io_async::Write;
+use esp_alloc as _;
+use esp_backtrace as _;
+use esp_hal::{
+    clock::CpuClock,
+    interrupt::software::SoftwareInterruptControl,
+    ram,
+    rng::Rng,
+    timer::timg::TimerGroup,
+};
+use esp_println::{print, println};
+use esp_radio::wifi::{
+    ModeConfig,
+    WifiController,
+    WifiDevice,
+    WifiEvent,
+    WifiStationState,
+    sta::StationConfig,
+};
+
+esp_bootloader_esp_idf::esp_app_desc!();
+
+// 简化静态分配宏
+macro_rules! static_cell {
+    ($t:ty, $val:expr) => {{
+        static CELL: static_cell::StaticCell<$t> = static_cell::StaticCell::new();
+        CELL.init($val)
+    }};
+}
+
+const SSID: &str = env!("SSID");
+const PASSWORD: &str = env!("PASSWORD");
+const MQTT_BROKER: &str = "127.0.0.1"; // 固定使用HiveMQ公共服务器
+const MQTT_PORT: u16 = 1883;
+const MQTT_USERNAME: &str = env!("MQTT_USERNAME");
+const MQTT_PASSWORD: &str = env!("MQTT_PASSWORD");
+const TOPIC_PUBLISH: &str = "esp32c3/test/pub";
+const TOPIC_SUBSCRIBE: &str = "esp32c3/test/sub";
+
+#[esp_rtos::main]
+async fn main(spawner: Spawner) -> ! {
+    esp_println::logger::init_logger_from_env();
+    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
+    let peripherals = esp_hal::init(config);
+
+    // 内存分配器
+    esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
+    esp_alloc::heap_allocator!(size: 36 * 1024);
+
+    // 系统初始化
+    let timg0 = TimerGroup::new(peripherals.TIMG0);
+    let sw_int = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
+    esp_rtos::start(timg0.timer0, sw_int.software_interrupt0);
+
+    // WiFi初始化
+    let (controller, interfaces) =
+        esp_radio::wifi::new(peripherals.WIFI, Default::default()).unwrap();
+    let wifi_interface = interfaces.station;
+
+    // 网络栈配置
+    let config = Config::dhcpv4(Default::default());
+    let rng = Rng::new();
+    let seed = (rng.random() as u64) << 32 | rng.random() as u64;
+
+    let (stack, runner) = embassy_net::new(
+        wifi_interface,
+        config,
+        static_cell!(StackResources<3>, StackResources::<3>::new()),
+        seed,
+    );
+
+    // 启动网络任务
+    spawner.spawn(wifi_connect(controller)).ok();
+    spawner.spawn(net_runner(runner)).ok();
+
+    println!("等待网络连接...");
+
+    // 等待网络就绪
+    while !stack.is_link_up() {
+        Timer::after(Duration::from_millis(500)).await;
+    }
+
+    println!("等待IP地址...");
+    loop {
+        if let Some(config) = stack.config_v4() {
+            println!("IP地址: {}", config.address);
+            break;
+        }
+        Timer::after(Duration::from_millis(500)).await;
+    }
+
+    println!("开始MQTT示例...");
+
+    // MQTT主循环
+    mqtt_main(spawner, stack).await
+}
+
+// 简化的MQTT函数
+async fn mqtt_main(spawner: Spawner, stack: embassy_net::Stack<'static>) -> ! {
+    println!("=== MQTT 客户端启动 ===");
+
+    let mut counter = 0;
+
+    loop {
+        println!("\n--- 连接尝试 #{} ---", counter + 1);
+
+        let server_ip = Ipv4Addr::new(192, 168, 26, 158); // test.mosquitto.org
+        let port = 1883;
+
+        let mut rx_buffer = [0; 2048]; // 增大接收缓冲区
+        let mut tx_buffer = [0; 1024];
+        let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
+        socket.set_timeout(Some(Duration::from_secs(10))); // 增加超时时间
+
+        match socket.connect((server_ip, port)).await {
+            Ok(_) => {
+                println!("TCP 连接成功");
+
+                // 1. 连接MQTT
+                match connect_mqtt(&mut socket, MQTT_USERNAME, MQTT_PASSWORD).await {
+                    Ok(_) => {
+                        println!("MQTT 连接成功");
+
+                        // 2. 订阅主题
+                        let topics = [
+                            // "esp32c3/test/pub", // 你发布的主题
+                            "esp32c3/test/sub", // 你订阅的主题
+                            "test/esp32",       // 测试主题
+                        ];
+
+                        for topic in topics.iter() {
+                            if subscribe_topic(&mut socket, topic).await.is_ok() {
+                                println!("已订阅: {}", topic);
+                            }
+                        }
+
+                        // 发送和接收循环
+                        mqtt_send_receive_loop(&mut socket).await;
+                    }
+                    Err(e) => {
+                        println!("MQTT 连接失败: {:?}", e);
+                    }
+                }
+            }
+            Err(e) => {
+                println!("TCP 连接失败: {:?}", e);
+            }
+        }
+
+        counter += 1;
+        println!("等待5秒后重试...");
+        Timer::after(Duration::from_secs(5)).await;
+    }
+}
+
+async fn mqtt_send_receive_loop(socket: &mut TcpSocket<'_>) {
+    let mut counter = 0;
+
+    loop {
+        // 发送10条测试消息
+        if let Ok(_) = publish_message(socket, TOPIC_PUBLISH, 1).await {
+            println!("已发布消息 1 次");
+        }
+
+        Timer::after(Duration::from_secs(2)).await; // 每2秒发送一次
+
+        // 接收消息（非阻塞）
+        receive_messages(socket).await;
+
+        // 定期发送PINGREQ保持连接
+        send_pingreq(socket).await.ok();
+
+        counter += 1;
+        Timer::after(Duration::from_secs(5)).await;
+    }
+}
+
+// MQTT连接报文（支持用户名密码）
+async fn connect_mqtt(
+    socket: &mut TcpSocket<'_>,
+    username: &str,
+    password: &str,
+) -> Result<(), ()> {
+    let mut buf = [0u8; 256]; // 增加缓冲区大小以容纳认证信息
+    let mut pos = 0;
+
+    // 固定报文头
+    buf[pos] = 0x10;
+    pos += 1; // CONNECT
+    let remaining_len_pos = pos; // 记录剩余长度位置
+    pos += 1; // 为剩余长度预留位置
+
+    // 协议名
+    buf[pos] = 0x00;
+    pos += 1;
+    buf[pos] = 0x04;
+    pos += 1;
+    buf[pos..pos + 4].copy_from_slice(b"MQTT");
+    pos += 4;
+
+    // 协议级别
+    buf[pos] = 0x04;
+    pos += 1; // MQTT 3.1.1
+
+    // 连接标志（根据是否有用户名密码设置）
+    let mut connect_flags = 0x02; // Clean Session
+
+    connect_flags |= 0x80; // 设置用户名标志位
+
+    connect_flags |= 0x40; // 设置密码标志位
+
+    buf[pos] = connect_flags;
+    pos += 1;
+
+    // 保持连接时间（60秒）
+    buf[pos] = 0x00;
+    pos += 1;
+    buf[pos] = 0x3C;
+    pos += 1;
+
+    // 客户端ID
+    let client_id = b"esp32c3_mqtt";
+    buf[pos] = 0x00;
+    pos += 1;
+    buf[pos] = client_id.len() as u8;
+    pos += 1;
+    buf[pos..pos + client_id.len()].copy_from_slice(client_id);
+    pos += client_id.len();
+
+    let username_bytes = username.as_bytes();
+    buf[pos] = 0x00;
+    pos += 1;
+    buf[pos] = username_bytes.len() as u8;
+    pos += 1;
+    buf[pos..pos + username_bytes.len()].copy_from_slice(username_bytes);
+    pos += username_bytes.len();
+
+    let password_bytes = password.as_bytes();
+    buf[pos] = 0x00;
+    pos += 1;
+    buf[pos] = password_bytes.len() as u8;
+    pos += 1;
+    buf[pos..pos + password_bytes.len()].copy_from_slice(password_bytes);
+    pos += password_bytes.len();
+
+    // 计算并设置剩余长度
+    let remaining_len = pos - (remaining_len_pos + 1);
+    buf[remaining_len_pos] = remaining_len as u8;
+
+    // 发送连接报文
+    if socket.write_all(&buf[..pos]).await.is_err() {
+        println!("发送连接报文失败");
+        return Err(());
+    }
+
+    // 等待CONNACK响应（4字节）
+    let mut ack_buf = [0u8; 4];
+    match socket.read(&mut ack_buf).await {
+        Ok(4) => {
+            match ack_buf[0] {
+                0x20 => {
+                    // CONNACK报文类型
+                    match ack_buf[3] {
+                        return_code => {
+                            let msg = handle_connack_return_code(return_code);
+                            if return_code == 0x00 {
+                                println!("MQTT连接成功");
+                                Ok(())
+                            } else {
+                                println!("MQTT连接失败: {}", msg);
+                                Err(())
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    println!("收到非CONNACK响应");
+                    Err(())
+                }
+            }
+        }
+        Ok(n) => {
+            println!("收到不完整响应: {}字节", n);
+            Err(())
+        }
+        Err(e) => {
+            println!("读取响应失败: {:?}", e);
+            Err(())
+        }
+    }
+}
+
+// 订阅主题
+async fn subscribe_topic(socket: &mut TcpSocket<'_>, topic: &str) -> Result<(), &'static str> {
+    let mut buf = [0u8; 64];
+    let mut pos = 0;
+
+    // SUBSCRIBE 报文 (QoS 1)
+    buf[pos] = 0x82;
+    pos += 1; // SUBSCRIBE + QoS 1
+
+    let len_pos = pos;
+    pos += 1; // 剩余长度占位
+
+    // 报文标识符
+    buf[pos] = 0x00;
+    pos += 1;
+    buf[pos] = 0x01;
+    pos += 1;
+
+    // 主题过滤器
+    let topic_len = topic.len() as u8;
+    buf[pos] = 0x00;
+    pos += 1;
+    buf[pos] = topic_len;
+    pos += 1;
+    buf[pos..pos + topic_len as usize].copy_from_slice(topic.as_bytes());
+    pos += topic_len as usize;
+
+    // 请求的 QoS (1 = 至少一次)
+    buf[pos] = 0x01;
+    pos += 1;
+
+    // 设置剩余长度
+    buf[len_pos] = (pos - len_pos - 1) as u8;
+
+    // 发送订阅请求
+    println!("发送 SUBSCRIBE 到主题: {}", topic);
+    socket
+        .write_all(&buf[..pos])
+        .await
+        .map_err(|_| "发送失败")?;
+
+    // 等待 SUBACK 响应 (最多等待 3 秒)
+    let start = embassy_time::Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        let mut ack_buf = [0u8; 5];
+        match socket.read(&mut ack_buf).await {
+            Ok(n) if n >= 5 => {
+                if ack_buf[0] == 0x90 {
+                    // SUBACK
+                    let packet_id = (ack_buf[2] as u16) << 8 | ack_buf[3] as u16;
+                    let return_code = ack_buf[4];
+
+                    if return_code == 0x01 {
+                        // QoS 1 成功
+                        println!("✅ 订阅成功 (Packet ID: {})", packet_id);
+                        return Ok(());
+                    } else {
+                        println!("❌ 订阅失败，返回码: 0x{:02X}", return_code);
+                        return Err("订阅失败");
+                    }
+                } else {
+                    // 不是 SUBACK，可能是其他报文，继续读取
+                    println!("收到非 SUBACK 报文: 0x{:02X}", ack_buf[0]);
+                    // 保存这个报文用于后续处理
+                    // 这里简化处理，实际应该缓冲
+                }
+            }
+            Ok(n) => {
+                println!("收到不完整数据: {} 字节", n);
+                Timer::after(Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(e) => {
+                println!("读取 SUBACK 错误: {:?}", e);
+                return Err("读取失败");
+            }
+        }
+    }
+
+    Err("等待 SUBACK 超时")
+}
+
+async fn receive_messages(socket: &mut TcpSocket<'_>) {
+    println!("开始接收消息");
+
+    // 使用更大的缓冲区，并保存状态
+    static mut BUFFER: [u8; 4096] = [0; 4096];
+    static mut BUFFER_POS: usize = 0;
+    static mut RESYNC_MODE: bool = false;  // 重新同步模式
+
+    // 读取新数据到缓冲区
+    unsafe {
+        if BUFFER_POS >= BUFFER.len() - 512 {
+            // 缓冲区快满了，移动数据到开头
+            println!("⚠️ 缓冲区快满，移动数据");
+            let move_len = BUFFER_POS;
+            BUFFER.copy_within(0..move_len, 0);
+            BUFFER_POS = move_len;
+        }
+
+        match socket.read(&mut BUFFER[BUFFER_POS..]).await {
+            Ok(n) if n > 0 => {
+                println!("收到 {} 字节数据", n);
+                BUFFER_POS += n;
+
+                // 处理缓冲区中的所有数据
+                let mut processed = 0;
+
+                while processed < BUFFER_POS {
+                    // 尝试找到有效的MQTT报文起始位置
+                    let start_pos = find_packet_start(&BUFFER[processed..BUFFER_POS]);
+
+                    if start_pos > 0 {
+                        println!("跳过 {} 字节无效数据，重新同步", start_pos);
+                        processed += start_pos;
+                        continue;
+                    }
+
+                    // 现在 processed 位置应该是有效报文的开始
+                    match parse_and_process_mqtt_packet(
+                        socket,
+                        &BUFFER[processed..BUFFER_POS]
+                    ).await {
+                        Ok(packet_len) => {
+                            processed += packet_len;
+                            println!("成功处理 {} 字节报文", packet_len);
+                        }
+                        Err(ParseError::Incomplete) => {
+                            println!("报文不完整，等待更多数据");
+                            break; // 跳出循环等待更多数据
+                        }
+                        Err(ParseError::Invalid) => {
+                            println!("无效报文，跳过1字节");
+                            processed += 1; // 跳过1字节继续尝试
+                        }
+                    }
+                }
+
+                // 移动未处理数据到缓冲区开头
+                if processed > 0 {
+                    if processed < BUFFER_POS {
+                        let remaining = BUFFER_POS - processed;
+                        BUFFER.copy_within(processed..BUFFER_POS, 0);
+                        BUFFER_POS = remaining;
+                        println!("移动 {} 字节未处理数据到缓冲区开头", remaining);
+
+                        if remaining > 0 {
+                            debug_hex(&BUFFER[..remaining], "缓冲区剩余数据");
+                        }
+                    } else {
+                        BUFFER_POS = 0;
+                        println!("缓冲区已清空");
+                    }
+                }
+            }
+            Ok(0) => println!("连接关闭"),
+            Err(e) => println!("读取错误: {:?}", e),
+            _ => {}
+        }
+    }
+}
+
+// 寻找有效的MQTT报文起始位置
+fn find_packet_start(data: &[u8]) -> usize {
+    if data.is_empty() {
+        return 0;
+    }
+
+    // 寻找可能的MQTT固定报头字节
+    let len = data.len();
+    let len = if len < 10 {
+        10
+    } else {
+        len
+    };
+    for i in 0..len {  // 最多检查前10字节
+        let byte = data[i];
+        let packet_type = byte & 0xF0;
+
+        // 检查是否是有效的MQTT报文类型
+        match packet_type {
+            0x10 | 0x20 | 0x30 | 0x40 | 0x50 | 0x60 | 0x70 |
+            0x80 | 0x90 | 0xA0 | 0xB0 | 0xC0 | 0xD0 | 0xE0 => {
+                // 这是有效的报文类型，尝试解析剩余长度
+                if i + 1 < data.len() {
+                    // 简单检查剩余长度编码是否合理
+                    let mut pos = i + 1;
+                    let mut remaining_len_bytes = 0;
+
+                    // 解码剩余长度（最多检查4字节）
+                    for _ in 0..4 {
+                        if pos >= data.len() {
+                            break;
+                        }
+
+                        remaining_len_bytes += 1;
+                        if (data[pos] & 0x80) == 0 {
+                            // 剩余长度编码结束
+                            let packet_len = i + 1 + remaining_len_bytes;
+                            if packet_len <= data.len() {
+                                return i; // 找到有效起始位置
+                            }
+                            break;
+                        }
+                        pos += 1;
+                    }
+                }
+            }
+            _ => {
+                // 不是有效的MQTT报文类型，继续查找
+            }
+        }
+    }
+
+    0  // 当前位置就是有效起始位置
+}
+
+// 解析和处理单个MQTT报文
+async fn parse_and_process_mqtt_packet(
+    socket: &mut TcpSocket<'_>,
+    data: &[u8]
+) -> Result<usize, ParseError> {
+    if data.is_empty() {
+        return Err(ParseError::Incomplete);
+    }
+
+    let packet_type = data[0] & 0xF0;
+
+    // 验证报文类型
+    if !is_valid_mqtt_packet_type(packet_type) {
+        return Err(ParseError::Invalid);
+    }
+
+    // 解析剩余长度
+    let (remaining_len, len_bytes) = parse_remaining_length(&data[1..])?;
+
+    // 计算总长度
+    let total_len = 1 + len_bytes + remaining_len as usize;
+
+    // 检查数据是否完整
+    if total_len > data.len() {
+        return Err(ParseError::Incomplete);
+    }
+
+    // 提取完整报文
+    let packet = &data[..total_len];
+
+    // 根据报文类型处理
+    match packet_type {
+        0x30 => { // PUBLISH
+            handle_publish_packet(socket, packet).await;
+        }
+        0x40 => { // PUBACK
+            println!("收到 PUBACK (发布确认)");
+        }
+        0x90 => { // SUBACK
+            println!("收到 SUBACK (订阅确认)");
+        }
+        0x20 => { // CONNACK
+            println!("收到 CONNACK (连接确认)");
+        }
+        0xD0 => { // PINGRESP
+            println!("收到 PINGRESP (心跳响应)");
+        }
+        _ => {
+            println!("其他报文类型: 0x{:02X}", packet_type);
+        }
+    }
+
+    Ok(total_len)
+}
+
+// 检查是否是有效的MQTT报文类型
+fn is_valid_mqtt_packet_type(packet_type: u8) -> bool {
+    matches!(packet_type,
+        0x10 | 0x20 | 0x30 | 0x40 | 0x50 | 0x60 | 0x70 |
+        0x80 | 0x90 | 0xA0 | 0xB0 | 0xC0 | 0xD0 | 0xE0
+    )
+}
+
+// 解析剩余长度
+fn parse_remaining_length(data: &[u8]) -> Result<(u32, usize), ParseError> {
+    let mut remaining_len = 0u32;
+    let mut multiplier = 1u32;
+    let mut pos = 0;
+
+    // 解码可变长度编码
+    for i in 0..4 {
+        if pos >= data.len() {
+            return Err(ParseError::Incomplete);
+        }
+
+        let byte = data[pos];
+        remaining_len += (byte as u32 & 0x7F) * multiplier;
+        multiplier *= 128;
+        pos += 1;
+
+        if (byte & 0x80) == 0 {
+            return Ok((remaining_len, pos));
+        }
+
+        if i == 3 {
+            return Err(ParseError::Invalid); // 编码过长
+        }
+    }
+
+    Err(ParseError::Invalid)
+}
+
+// 处理PUBLISH报文
+async fn handle_publish_packet(socket: &mut TcpSocket<'_>, packet: &[u8]) {
+    println!("处理PUBLISH报文 ({}字节)", packet.len());
+
+    match extract_publish_info(packet) {
+        Some((topic, payload, packet_id, qos)) => {
+            println!("📨 收到消息:");
+            println!("  主题: {}", topic);
+            println!("  内容: {}", payload);
+            println!("  QoS: {}", qos);
+
+            // 如果是QoS 1，需要发送PUBACK
+            if qos == 1 && packet_id.is_some() {
+                let pid = packet_id.unwrap();
+                println!("发送PUBACK, packet_id: {}", pid);
+                send_puback(socket, pid).await.ok();
+            }
+        }
+        None => {
+            println!("无法解析PUBLISH报文");
+            debug_hex(packet, "原始报文数据");
+        }
+    }
+}
+
+// 提取PUBLISH报文信息
+fn extract_publish_info(packet: &[u8]) -> Option<(&str, &str, Option<u16>, u8)> {
+    if packet.len() < 7 || (packet[0] & 0xF0) != 0x30 {
+        return None;
+    }
+
+    let qos = (packet[0] & 0x06) >> 1;
+
+    // 解析剩余长度
+    let (remaining_len, len_bytes) = parse_remaining_length(&packet[1..]).ok()?;
+
+    let mut pos = 1 + len_bytes;
+
+    // 读取主题长度
+    if pos + 2 > packet.len() {
+        return None;
+    }
+    let topic_len = ((packet[pos] as usize) << 8) | (packet[pos + 1] as usize);
+    pos += 2;
+
+    // 读取主题
+    if pos + topic_len > packet.len() {
+        return None;
+    }
+    let topic_bytes = &packet[pos..pos + topic_len];
+    let topic = match str::from_utf8(topic_bytes) {
+        Ok(s) => s,
+        Err(_) => return None,
+    };
+    pos += topic_len;
+
+    // 读取报文标识符（QoS 1或2）
+    let packet_id = if qos > 0 {
+        if pos + 2 > packet.len() {
+            return None;
+        }
+        let pid = ((packet[pos] as u16) << 8) | packet[pos + 1] as u16;
+        pos += 2;
+        Some(pid)
+    } else {
+        None
+    };
+
+    // 读取载荷
+    let payload_len = remaining_len as usize - (pos - (1 + len_bytes));
+    let payload = if payload_len > 0 && pos < packet.len() {
+        let payload_end = pos + payload_len;
+        let payload_bytes = &packet[pos..payload_end.min(packet.len())];
+        match str::from_utf8(payload_bytes) {
+            Ok(s) => s,
+            Err(_) => "[二进制数据]",
+        }
+    } else {
+        ""
+    };
+
+    Some((topic, payload, packet_id, qos))
+}
+
+// 错误类型
+#[derive(Debug)]
+enum ParseError {
+    Incomplete,
+    Invalid,
+}
+
+// 打印十六进制数据的函数
+fn debug_hex(data: &[u8], label: &str) {
+    println!("{} ({}字节):", label, data.len());
+
+    if data.is_empty() {
+        println!("  [空]");
+        return;
+    }
+
+    for (i, chunk) in data.chunks(16).enumerate() {
+        print!("{:04X}: ", i * 16);
+
+        // 十六进制部分
+        for &byte in chunk {
+            print!("{:02X} ", byte);
+        }
+
+        // 补齐空格
+        for _ in chunk.len()..16 {
+            print!("   ");
+        }
+
+        print!(" ");
+
+        // ASCII部分
+        for &byte in chunk {
+            if byte >= 32 && byte <= 126 {
+                print!("{}", byte as char);
+            } else {
+                print!(".");
+            }
+        }
+
+        println!();
+    }
+}
+
+// 提取PUBLISH报文的报文标识符
+fn extract_packet_id(data: &[u8]) -> Option<u16> {
+    if data.len() < 5 || (data[0] & 0xF0) != 0x30 {
+        return None;
+    }
+
+    let qos = (data[0] & 0x06) >> 1;
+    if qos == 0 {
+        return None; // QoS 0没有报文标识符
+    }
+
+    // 找到报文标识符的位置
+    let mut pos = 1;
+
+    // 跳过剩余长度
+    while pos < data.len() && pos < 5 {
+        if (data[pos] & 0x80) == 0 {
+            pos += 1;
+            break;
+        }
+        pos += 1;
+    }
+
+    // 跳过主题长度和主题
+    if pos + 2 > data.len() {
+        return None;
+    }
+    let topic_len = ((data[pos] as usize) << 8) | (data[pos + 1] as usize);
+    pos += 2 + topic_len;
+
+    // 获取报文标识符
+    if pos + 1 < data.len() {
+        Some(((data[pos] as u16) << 8) | data[pos + 1] as u16)
+    } else {
+        None
+    }
+}
+
+// 发送PUBACK的函数
+async fn send_puback(socket: &mut TcpSocket<'_>, packet_id: u16) -> Result<(), embassy_net::tcp::Error> {
+    let mut packet = [0u8; 4];
+    packet[0] = 0x40; // PUBACK类型
+    packet[1] = 0x02; // 剩余长度
+    packet[2] = (packet_id >> 8) as u8;
+    packet[3] = packet_id as u8;
+
+    socket.write_all(&packet).await
+}
+
+// 发送 PUBACK (QoS 1)
+// async fn send_puback(
+//     socket: &mut TcpSocket<'_>,
+//     publish_packet: &[u8],
+// ) -> Result<(), &'static str> {
+//     if publish_packet.len() < 5 {
+//         return Err("报文太短");
+//     }
+//
+//     // 提取报文标识符
+//     let mut pos = 1;
+//     let mut remaining_len = (publish_packet[pos] & 0x7F) as usize;
+//     pos += 1;
+//
+//     while (publish_packet[pos - 1] & 0x80) != 0 {
+//         pos += 1;
+//     }
+//
+//     // 主题长度
+//     let topic_len = ((publish_packet[pos] as usize) << 8) | publish_packet[pos + 1] as usize;
+//     pos += 2 + topic_len;
+//
+//     if pos + 2 > publish_packet.len() {
+//         return Err("找不到报文标识符");
+//     }
+//
+//     let packet_id_msb = publish_packet[pos];
+//     let packet_id_lsb = publish_packet[pos + 1];
+//
+//     // 构建 PUBACK
+//     let puback = [0x40, 0x02, packet_id_msb, packet_id_lsb];
+//
+//     socket.write_all(&puback).await.map_err(|_| "发送失败")
+// }
+
+// 发送 PINGREQ 保持连接
+async fn send_pingreq(socket: &mut TcpSocket<'_>) -> Result<(), &'static str> {
+    let pingreq = [0xC0, 0x00]; // PINGREQ 报文
+    socket.write_all(&pingreq).await.map_err(|_| "发送失败")
+}
+
+// 发布消息
+async fn publish_message(socket: &mut TcpSocket<'_>, topic: &str, count: u32) -> Result<(), ()> {
+    let mut buf = [0u8; 128];
+    let mut pos = 0;
+
+    // PUBLISH报文头
+    buf[pos] = 0x32;
+    pos += 1; // PUBLISH + QoS 1
+    pos += 1; // 剩余长度稍后填写
+
+    // 主题名
+    let topic_len = topic.len() as u8;
+    buf[pos] = 0x00;
+    pos += 1; // 长度高位
+    buf[pos] = topic_len;
+    pos += 1; // 长度低位
+    buf[pos..pos + topic_len as usize].copy_from_slice(topic.as_bytes());
+    pos += topic_len as usize;
+
+    // 报文标识符
+    buf[pos] = 0x00;
+    pos += 1; // 高位
+    buf[pos] = 0x01;
+    pos += 1; // 低位
+
+    // 消息负载
+    let payload = "pong";
+    let payload_bytes = payload.as_bytes();
+    buf[pos..pos + payload_bytes.len()].copy_from_slice(payload_bytes);
+    pos += payload_bytes.len();
+
+    // 设置剩余长度
+    let remaining = (pos - 2) as u8;
+    buf[1] = remaining;
+
+    // 发送
+    if socket.write_all(&buf[..pos]).await.is_err() {
+        return Err(());
+    }
+
+    println!("发布消息: {}", payload);
+
+    // 等待PUBACK响应
+    let mut ack_buf = [0u8; 4];
+    match socket.read(&mut ack_buf).await {
+        Ok(4) if ack_buf[0] == 0x40 => Ok(()), // PUBACK
+        _ => Err(()),
+    }
+}
+
+fn handle_connack_return_code(code: u8) -> &'static str {
+    match code {
+        0x00 => "连接成功",
+        0x01 => "不支持的协议版本",
+        0x02 => "客户端标识符无效",
+        0x03 => "服务器不可用",
+        0x04 => "用户名或密码错误",
+        0x05 => "未授权",
+        _ => "未知错误",
+    }
+}
+
+// WiFi连接任务（保持原样）
+#[embassy_executor::task]
+async fn wifi_connect(mut controller: WifiController<'static>) {
+    println!("启动WiFi连接");
+
+    loop {
+        match esp_radio::wifi::station_state() {
+            WifiStationState::Connected => {
+                controller
+                    .wait_for_event(WifiEvent::StationDisconnected)
+                    .await;
+                Timer::after(Duration::from_millis(5000)).await
+            }
+            _ => {}
+        }
+
+        if !matches!(controller.is_started(), Ok(true)) {
+            let station_config = ModeConfig::Station(
+                StationConfig::default()
+                    .with_ssid(SSID.into())
+                    .with_password(PASSWORD.into()),
+            );
+            controller.set_config(&station_config).unwrap();
+            controller.start_async().await.unwrap();
+        }
+
+        match controller.connect_async().await {
+            Ok(_) => println!("WiFi连接成功"),
+            Err(e) => {
+                println!("WiFi连接失败: {:?}", e);
+                Timer::after(Duration::from_millis(5000)).await
+            }
+        }
+    }
+}
+
+// 网络运行任务
+#[embassy_executor::task]
+async fn net_runner(mut runner: Runner<'static, WifiDevice<'static>>) {
+    runner.run().await
+}

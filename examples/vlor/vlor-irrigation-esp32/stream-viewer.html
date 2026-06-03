@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ESP32 Camera Stream</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      background: #1a1a2e;
+      color: #eee;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px;
+    }
+
+    h1 {
+      font-size: 1.5rem;
+      margin-bottom: 20px;
+      color: #00d9ff;
+    }
+
+    .container {
+      max-width: 800px;
+      width: 100%;
+    }
+
+    .video-wrapper {
+      background: #000;
+      border-radius: 8px;
+      overflow: hidden;
+      box-shadow: 0 4px 20px rgba(0, 217, 255, 0.2);
+      position: relative;
+    }
+
+    .video-wrapper img {
+      width: 100%;
+      display: block;
+    }
+
+    .status-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 15px;
+      background: #16213e;
+      border-top: 1px solid #0f3460;
+      font-size: 0.85rem;
+    }
+
+    .status-indicator {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .status-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #666;
+    }
+
+    .status-dot.connected {
+      background: #00ff88;
+      box-shadow: 0 0 10px #00ff88;
+    }
+
+    .status-dot.error {
+      background: #ff4444;
+      box-shadow: 0 0 10px #ff4444;
+    }
+
+    .stats {
+      display: flex;
+      gap: 20px;
+      color: #888;
+    }
+
+    .stats span {
+      color: #00d9ff;
+    }
+
+    .controls {
+      margin-top: 20px;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    button {
+      background: #0f3460;
+      color: #eee;
+      border: 1px solid #00d9ff;
+      padding: 10px 20px;
+      border-radius: 5px;
+      cursor: pointer;
+      font-size: 0.9rem;
+      transition: all 0.2s;
+    }
+
+    button:hover {
+      background: #00d9ff;
+      color: #1a1a2e;
+    }
+
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .log {
+      margin-top: 20px;
+      background: #0f3460;
+      border-radius: 5px;
+      padding: 15px;
+      max-height: 200px;
+      overflow-y: auto;
+      font-family: monospace;
+      font-size: 0.8rem;
+      color: #888;
+    }
+
+    .log .info {
+      color: #00d9ff;
+    }
+
+    .log .success {
+      color: #00ff88;
+    }
+
+    .log .error {
+      color: #ff4444;
+    }
+
+    .placeholder {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 400px;
+      color: #666;
+    }
+
+    .placeholder svg {
+      width: 80px;
+      height: 80px;
+      margin-bottom: 20px;
+      opacity: 0.3;
+    }
+
+    .mode-toggle {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-left: auto;
+    }
+
+    .mode-toggle label {
+      font-size: 0.85rem;
+      color: #888;
+    }
+
+    select {
+      background: #0f3460;
+      color: #eee;
+      border: 1px solid #00d9ff;
+      padding: 5px 10px;
+      border-radius: 5px;
+      font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>ESP32 Camera Stream Viewer</h1>
+
+    <div class="video-wrapper">
+      <div id="placeholder" class="placeholder">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+        </svg>
+        <p>Waiting for video stream...</p>
+        <p style="font-size: 0.8rem; margin-top: 10px;">Configure ESP32 to send frames to this server</p>
+      </div>
+      <img id="video" style="display: none;" alt="Camera Stream" />
+      
+      <div class="status-bar">
+        <div class="status-indicator">
+          <div id="statusDot" class="status-dot"></div>
+          <span id="statusText">Connecting...</span>
+        </div>
+        <div class="stats">
+          <div>Frames: <span id="frameCount">0</span></div>
+          <div>Size: <span id="frameSize">-</span></div>
+          <div>Viewers: <span id="viewerCount">0</span></div>
+          <div>WS: <span id="wsStatus">-</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="controls">
+      <button id="btnRefresh" onclick="refreshStatus()">Refresh Status</button>
+      <button id="btnSave" onclick="saveCurrentFrame()" disabled>Save Frame</button>
+      <div class="mode-toggle">
+        <label for="streamMode">Mode:</label>
+        <select id="streamMode" onchange="changeMode()">
+          <option value="mjpeg">MJPEG Stream</option>
+          <option value="polling">Polling (500ms)</option>
+        </select>
+      </div>
+    </div>
+
+    <div id="log" class="log"></div>
+  </div>
+
+  <script>
+    const video = document.getElementById('video');
+    const placeholder = document.getElementById('placeholder');
+    const statusDot = document.getElementById('statusDot');
+    const statusText = document.getElementById('statusText');
+    const frameCount = document.getElementById('frameCount');
+    const frameSize = document.getElementById('frameSize');
+    const viewerCount = document.getElementById('viewerCount');
+    const wsStatus = document.getElementById('wsStatus');
+    const btnSave = document.getElementById('btnSave');
+    const logEl = document.getElementById('log');
+
+    let frameCounter = 0;
+    let currentMode = 'mjpeg';
+    let pollingInterval = null;
+    let latestBlobUrl = null;
+
+    function log(message, type = 'info') {
+      const time = new Date().toLocaleTimeString();
+      const entry = document.createElement('div');
+      entry.className = type;
+      entry.textContent = `[${time}] ${message}`;
+      logEl.appendChild(entry);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function showVideo() {
+      video.style.display = 'block';
+      placeholder.style.display = 'none';
+    }
+
+    function hideVideo() {
+      video.style.display = 'none';
+      placeholder.style.display = 'flex';
+    }
+
+    function setStatus(status, text) {
+      statusDot.className = 'status-dot ' + status;
+      statusText.textContent = text;
+    }
+
+    // MJPEG Stream Mode
+    function startMjpegStream() {
+      if (pollingInterval) {
+        clearInterval(pollingInterval);
+        pollingInterval = null;
+      }
+
+      log('Starting MJPEG stream...', 'info');
+      
+      // Clean up previous blob URL
+      if (latestBlobUrl) {
+        URL.revokeObjectURL(latestBlobUrl);
+        latestBlobUrl = null;
+      }
+
+      video.onload = () => {
+        frameCounter++;
+        frameCount.textContent = frameCounter;
+        showVideo();
+        setStatus('connected', 'Streaming');
+        btnSave.disabled = false;
+        log(`Frame ${frameCounter} received`, 'success');
+      };
+
+      video.onerror = () => {
+        setStatus('error', 'Stream error');
+        log('Stream error, retrying...', 'error');
+        setTimeout(() => startMjpegStream(), 2000);
+      };
+
+      video.src = '/stream.mjpeg?t=' + Date.now();
+    }
+
+    // Polling Mode
+    function startPolling() {
+      if (pollingInterval) {
+        clearInterval(pollingInterval);
+      }
+
+      log('Starting polling mode (500ms interval)...', 'info');
+
+      pollingInterval = setInterval(async () => {
+        try {
+          const response = await fetch('/stream.mjpeg');
+          if (response.ok) {
+            const blob = await response.blob();
+            if (blob.size > 0) {
+              if (latestBlobUrl) {
+                URL.revokeObjectURL(latestBlobUrl);
+              }
+              latestBlobUrl = URL.createObjectURL(blob);
+              video.src = latestBlobUrl;
+              
+              frameCounter++;
+              frameCount.textContent = frameCounter;
+              frameSize.textContent = formatSize(blob.size);
+              showVideo();
+              setStatus('connected', 'Connected (Polling)');
+              btnSave.disabled = false;
+            }
+          }
+        } catch (e) {
+          // Silently fail during polling
+        }
+      }, 500);
+    }
+
+    function formatSize(bytes) {
+      if (bytes < 1024) return bytes + ' B';
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+      return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+
+    async function refreshStatus() {
+      try {
+        const response = await fetch('/status');
+        const data = await response.json();
+        
+        viewerCount.textContent = data.viewers;
+        if (data.has_frame) {
+          frameSize.textContent = formatSize(data.frame_size);
+        }
+        
+        // Update WebSocket status
+        if (data.ws_connected) {
+          wsStatus.textContent = 'Connected';
+          wsStatus.style.color = '#00ff88';
+        } else {
+          wsStatus.textContent = 'Connecting...';
+          wsStatus.style.color = '#ffaa00';
+        }
+        
+        log(`Status: ${data.frames_received} frames, ${data.viewers} viewers, WS: ${data.ws_connected ? 'connected' : 'disconnected'}`, 'info');
+        if (data.status) {
+          log(`  ${data.status}`, 'info');
+        }
+      } catch (e) {
+        log('Failed to get status: ' + e.message, 'error');
+        setStatus('error', 'Disconnected');
+      }
+    }
+
+    function saveCurrentFrame() {
+      if (!video.src || video.src === window.location.href) return;
+      
+      // Create a canvas to capture the current frame
+      const canvas = document.createElement('canvas');
+      canvas.width = video.naturalWidth;
+      canvas.height = video.naturalHeight;
+      
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0);
+      
+      canvas.toBlob((blob) => {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `frame_${Date.now()}.jpg`;
+        a.click();
+        URL.revokeObjectURL(url);
+        log('Frame saved', 'success');
+      }, 'image/jpeg');
+    }
+
+    function changeMode() {
+      currentMode = document.getElementById('streamMode').value;
+      
+      // Clean up
+      if (pollingInterval) {
+        clearInterval(pollingInterval);
+        pollingInterval = null;
+      }
+      video.src = '';
+      
+      if (currentMode === 'mjpeg') {
+        startMjpegStream();
+      } else {
+        startPolling();
+      }
+    }
+
+    // Initialize
+    log('Camera stream viewer initialized', 'info');
+    log('Connecting to ESP32 via WebSocket: ws://127.0.0.1:3000/ws/video/stream', 'info');
+    log('Set ESP32_WS_URL environment variable to change WebSocket URL', 'info');
+    
+    // Start with MJPEG stream
+    startMjpegStream();
+    
+    // Periodic status check
+    setInterval(refreshStatus, 3000);
+  </script>
+</body>
+</html>

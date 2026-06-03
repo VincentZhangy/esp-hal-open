@@ -1,0 +1,104 @@
+[package]
+name = "vlor-irrigation-esp32-ota"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+embassy-executor = "0.9.0"
+embassy-futures = "0.1"
+embassy-sync = "0.7"
+embedded-storage = "0.3.1"
+embassy-time = "0.5.0"
+embedded-io-async = "0.6.1"
+embassy-net = { version = "0.7.0", features = [
+    "dhcpv4",
+    "tcp",
+    "udp",
+] }
+esp-alloc = { path = "../../../esp-alloc" }
+esp-backtrace = { path = "../../../esp-backtrace", features = [
+    "panic-handler",
+    "println"
+] }
+esp-bootloader-esp-idf = { path = "../../../esp-bootloader-esp-idf" }
+esp-hal = { path = "../../../esp-hal", features = ["log-04", "unstable"] }
+esp-println = { path = "../../../esp-println", features = ["log-04"] }
+esp-storage = { path = "../../../esp-storage"}
+esp-rtos = { path = "../../../esp-rtos", features = ["esp-radio", "embassy", "log-04"] }
+esp-radio = { path = "../../../esp-radio", features = [
+    "wifi",
+    "ble",
+    "log-04",
+    "unstable",
+] }
+log = "0.4.27"
+trouble-host = { version = "0.5.0", features = [
+    "default-packet-pool-mtu-255",
+    "derive",
+] }
+static_cell = "2.1.1"
+heapless = "0.9.2"
+sht4x = { version = "0.2.0", features = ["embedded-hal-async"] }
+
+[features]
+esp32 = [
+    "esp-backtrace/esp32",
+    "esp-bootloader-esp-idf/esp32",
+    "esp-hal/esp32",
+    "esp-rtos/esp32",
+    "esp-radio/esp32",
+    "esp-storage/esp32",
+]
+esp32c2 = [
+    "esp-backtrace/esp32c2",
+    "esp-bootloader-esp-idf/esp32c2",
+    "esp-hal/esp32c2",
+    "esp-rtos/esp32c2",
+    "esp-radio/esp32c2",
+    "esp-storage/esp32c2",
+]
+esp32c3 = [
+    "esp-backtrace/esp32c3",
+    "esp-bootloader-esp-idf/esp32c3",
+    "esp-hal/esp32c3",
+    "esp-rtos/esp32c3",
+    "esp-radio/esp32c3",
+    "esp-storage/esp32c3",
+]
+esp32c6 = [
+    "esp-backtrace/esp32c6",
+    "esp-bootloader-esp-idf/esp32c6",
+    "esp-hal/esp32c6",
+    "esp-rtos/esp32c6",
+    "esp-radio/esp32c6",
+    "esp-storage/esp32c6",
+]
+esp32h2 = [
+    "esp-backtrace/esp32h2",
+    "esp-bootloader-esp-idf/esp32h2",
+    "esp-hal/esp32h2",
+    "esp-rtos/esp32h2",
+    "esp-radio/esp32h2",
+    "esp-storage/esp32h2",
+]
+esp32s3 = [
+    "esp-backtrace/esp32s3",
+    "esp-bootloader-esp-idf/esp32s3",
+    "esp-hal/esp32s3",
+    "esp-rtos/esp32s3",
+    "esp-radio/esp32s3",
+    "esp-storage/esp32s3",
+]
+
+[profile.release]
+debug            = false
+debug-assertions = false
+overflow-checks  = false
+lto              = true
+codegen-units    = 1
+strip            = true
+panic            = "abort"
+
+[package.metadata.cargo-machete]
+# static_cell is used indirectly in #[gatt_service] macro.
+ignored = ["embassy-sync", "static_cell"]

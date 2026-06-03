@@ -1,0 +1,38 @@
+[target.'cfg(target_arch = "riscv32")']
+runner    = "espflash flash --monitor"
+rustflags = [
+  "-C", "link-arg=-Tlinkall.x",
+  "-C", "force-frame-pointers",
+  "-C", "debuginfo=2",    # 生成完整的调试符号
+]
+
+[target.'cfg(target_arch = "xtensa")']
+runner    = "espflash flash --monitor"
+rustflags = [
+  # GNU LD
+  "-C", "link-arg=-Wl,-Tlinkall.x",
+  "-C", "link-arg=-nostartfiles",
+  "-C", "debuginfo=2",    # 生成完整的调试符号
+
+  # LLD
+  # "-C", "link-arg=-Tlinkall.x",
+  # "-C", "linker=rust-lld",
+]
+
+[env]
+ESP_LOG = "info"
+ESP_ALLOC_CONFIG_HEAP_ALGORITHM = "TLSF"
+#MQTT_BROKER = "115.190.198.147"
+MQTT_BROKER = "192.168.43.252"
+MQTT_USERNAME = "vlor"
+MQTT_PASSWORD = "vlor_irrigation@2025"
+#WEB_SOCKET_HOST = "115.190.198.147"
+WEB_SOCKET_HOST = "192.168.43.252"
+WEB_SOCKET_PORT = "3000"
+WEB_SOCKET_PATH = "/ws/stream/device"
+HTTP_API_HOST = "192.168.43.252"
+HTTP_API_PORT = "3000"
+HTTP_API_PATH = "/api/camera/frame"
+
+[unstable]
+build-std = ["core", "alloc"]

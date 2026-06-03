@@ -1,0 +1,15 @@
+{
+  "name": "esp32-stream-viewer",
+  "version": "1.0.0",
+  "description": "ESP32 Camera Stream Viewer via WebSocket",
+  "main": "stream-viewer.js",
+  "scripts": {
+    "start": "node stream-viewer.js",
+    "dev": "node stream-viewer.js"
+  },
+  "dependencies": {
+    "ws": "^8.16.0"
+  },
+  "keywords": ["esp32", "camera", "websocket", "stream"],
+  "license": "MIT"
+}
