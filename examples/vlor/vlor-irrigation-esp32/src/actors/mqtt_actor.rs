@@ -14,10 +14,11 @@
 
 use alloc::{format, string::{String, ToString}, vec::Vec};
 use core::str::from_utf8;
+use core::sync::atomic::{AtomicBool, Ordering};
 use heapless::Vec as HVec;
 
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either3, select3};
 use embassy_net::{Stack, tcp::TcpSocket};
 use embassy_time::{Duration, Instant, Timer};
 use log::*;
@@ -39,8 +40,12 @@ static mut RX_BUF: [u8; RX_BUF_SIZE] = [0; RX_BUF_SIZE];
 #[unsafe(link_section = ".psram.bss")]
 static mut TX_BUF: [u8; TX_BUF_SIZE] = [0; TX_BUF_SIZE];
 
+/// MQTT 连接状态（供其他 Actor 查询，如 WS 重连前检查）
+pub static MQTT_CONNECTED: AtomicBool = AtomicBool::new(false);
+
 // ========== 常量定义 ==========
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+const HEARTBEAT_TIMER_SAFETY: Duration = Duration::from_secs(15);
 const STABLE_THRESHOLD: Duration = Duration::from_secs(300);
 const RECEIVE_BUF_SIZE: usize = 1024; // MQTT 消息接收缓冲区
 
@@ -183,6 +188,7 @@ async fn mqtt_actor_task(
                 }
                 Err(e) => {
                     warn!("[MQTT] connect failed: {:?}", e);
+                    notify_mqtt_status(event_bus, false).await;
                     reconnect_attempts = reconnect_attempts.saturating_add(1);
                     let delay = calculate_backoff(reconnect_attempts);
                     Timer::after(Duration::from_secs(delay)).await;
@@ -199,29 +205,7 @@ async fn mqtt_actor_task(
         };
 
         // ========================
-        // 3. 心跳保活检查
-        // ========================
-        if Instant::now() - last_activity >= HEARTBEAT_INTERVAL {
-            match c.keep_alive().await {
-                Ok(_) => {
-                    last_activity = Instant::now();
-                    debug!("[MQTT] keep-alive OK");
-                    notify_mqtt_status(event_bus, true).await;
-                }
-                Err(e) => {
-                    warn!("[MQTT] keep-alive failed: {:?}, reconnecting", e);
-                    // 主动断开连接，让重连逻辑处理
-                    disconnect_client(c).await;
-                    client = None;
-                    connected_since = None;
-                    notify_mqtt_status(event_bus, false).await;
-                    continue;
-                }
-            }
-        }
-
-        // ========================
-        // 4. 稳定连接重置重连计数
+        // 3. 稳定连接重置重连计数
         // ========================
         if let Some(since) = connected_since {
             if Instant::now() - since >= STABLE_THRESHOLD {
@@ -230,28 +214,55 @@ async fn mqtt_actor_task(
         }
 
         // ========================
-        // 5. 事件/消息双路监听（非阻塞）
+        // 4. 事件/MQTT消息/心跳三路监听（方案1：心跳独立分支）
         // ========================
+        // 心跳作为 select3 的独立分支，不再依赖循环顶部检查。
+        // 即使 receive() 或事件处理因 WS 流量阻塞，心跳仍能及时触发。
         let mut receive_buf = [0u8; RECEIVE_BUF_SIZE];
+        let heartbeat_timer = Timer::after(HEARTBEAT_TIMER_SAFETY);
 
-        match select(
+        match select3(
             receiver.recv(),
-            c.receive(&mut receive_buf), // 假设 receive 返回 Result<Option<Message>, Error>
+            c.receive(&mut receive_buf),
+            heartbeat_timer,
         )
         .await
         {
+            // ===== 心跳定时器触发（方案1：独立分支） =====
+            Either3::Third(_) => {
+                if Instant::now() - last_activity >= HEARTBEAT_INTERVAL {
+                    match c.keep_alive().await {
+                        Ok(_) => {
+                            last_activity = Instant::now();
+                            debug!("[MQTT] keep-alive OK (select3 timer branch)");
+                            notify_mqtt_status(event_bus, true).await;
+                        }
+                        Err(e) => {
+                            warn!("[MQTT] keep-alive failed: {:?}, reconnecting", e);
+                            disconnect_client(c).await;
+                            client = None;
+                            connected_since = None;
+                            notify_mqtt_status(event_bus, false).await;
+                            continue;
+                        }
+                    }
+                } else {
+                    debug!("[MQTT] heartbeat timer fired but activity recent, skip ping");
+                }
+            }
+
             // ===== EventBus 事件 =====
-            Either::First(event) => match event.topic {
+            Either3::First(event) => match event.topic {
                 Topic::DeviceMode => {
                     if let EventPayload::ModeChanged { policy, .. } = event.payload {
                         match policy.mqtt {
                             MqttState::Disconnected => {
                                 info!("[MQTT] policy: disconnect");
                                 allow_connect = false;
-                                disconnect_requested = true; // 触发断开
+                                disconnect_requested = true;
                             }
                             MqttState::Connected => {
-                                allow_connect = true; // 允许重连
+                                allow_connect = true;
                             }
                             _ => {}
                         }
@@ -269,7 +280,6 @@ async fn mqtt_actor_task(
                             cached_sensor = Some((t, h));
                             if let Err(e) = publish_sensor(c, &sensor_topic, t, h).await {
                                 warn!("[MQTT] publish sensor failed: {:?}", e);
-                                // 缓存保留，下次重连或下次事件再试
                             } else {
                                 last_activity = Instant::now();
                             }
@@ -293,7 +303,7 @@ async fn mqtt_actor_task(
                     if let EventPayload::WifiStatus { connected, .. } = event.payload {
                         if !connected {
                             warn!("[MQTT] wifi lost, disconnecting MQTT");
-                            disconnect_requested = true; // 触发断开
+                            disconnect_requested = true;
                         }
                     }
                 }
@@ -302,8 +312,7 @@ async fn mqtt_actor_task(
             },
 
             // ===== MQTT 消息 =====
-            Either::Second(msg) => {
-                // 无论是否收到有效消息，都更新活动时间（避免某些库返回 Ok(None) 的情况）
+            Either3::Second(msg) => {
                 last_activity = Instant::now();
 
                 match msg {
@@ -331,7 +340,6 @@ async fn mqtt_actor_task(
                             };
                             event_bus.publish(Topic::HardwareControl, event).await;
 
-                            // 回复状态（复用当前连接）
                             let _ = publish_status(c, &sta_topic, state).await;
                         } else if message.topic == heart_topic {
                             if let Err(e) = c
@@ -342,13 +350,10 @@ async fn mqtt_actor_task(
                             }
                             notify_mqtt_status(event_bus, true).await;
                         } else if message.topic == motor_topic {
-                            // 处理电机控制命令
                             handle_motor_command(event_bus, message.payload).await;
                         }
                     }
-                    Ok(None) => {
-                        // 无消息，继续循环（已更新 last_activity）
-                    }
+                    Ok(None) => {}
                     Err(e) => {
                         warn!("[MQTT] receive error: {:?}, reconnecting", e);
                         disconnect_client(c).await;
@@ -359,7 +364,6 @@ async fn mqtt_actor_task(
                 }
             }
         }
-        // 注意：已移除多余的 5ms 延迟，避免空转
     }
 }
 
@@ -387,7 +391,7 @@ async fn connect_mqtt(
     let config = MqttConfig::new(device_id.to_string())
         .with_username(MQTT_USERNAME)
         .with_password(MQTT_PASSWORD)
-        .with_keep_alive(30)
+        .with_keep_alive(60)
         .with_clean_session(true);
 
     let mut client = MqttClient::new(socket, config);
@@ -516,6 +520,7 @@ fn is_wifi_ready(stack: &Stack<'static>) -> bool {
 }
 
 async fn notify_mqtt_status(bus: &'static EventBus, connected: bool) {
+    MQTT_CONNECTED.store(connected, Ordering::Relaxed);
     info!(
         "[MQTT] MQTT status: {}",
         if connected {

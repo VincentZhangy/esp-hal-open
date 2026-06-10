@@ -77,6 +77,8 @@ impl Default for WebSocketConfig {
 pub enum WebSocketError {
     ConnectFailed,
     HandshakeFailed,
+    /// 服务端在 HTTP 升级阶段关闭了 TCP 连接（与 HandshakeFailed 区分，便于重连策略判断）
+    HandshakeConnectionClosed,
     HandshakeRejected(u16),
     WriteFailed,
     ReadFailed,
@@ -98,6 +100,7 @@ impl core::fmt::Display for WebSocketError {
         match self {
             Self::ConnectFailed => write!(f, "TCP connection failed"),
             Self::HandshakeFailed => write!(f, "WebSocket handshake failed"),
+            Self::HandshakeConnectionClosed => write!(f, "WebSocket handshake connection closed by server"),
             Self::HandshakeRejected(code) => write!(f, "WebSocket handshake rejected (HTTP {})", code),
             Self::WriteFailed => write!(f, "WebSocket write failed"),
             Self::ReadFailed => write!(f, "WebSocket read failed"),
@@ -849,7 +852,7 @@ Sec-WebSocket-Version: 13\r\n\
             })??;
         if n == 0 {
             error!("[WebSocketBG] Handshake connection closed by server during headers (read {} bytes total)", response.len());
-            return Err(WebSocketError::HandshakeFailed);
+            return Err(WebSocketError::HandshakeConnectionClosed);
         }
         response.extend_from_slice(&buf[..n]);
         debug!("[WebSocketBG] Read {} bytes, total: {}", n, response.len());

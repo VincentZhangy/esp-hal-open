@@ -472,23 +472,26 @@ async fn do_connect_with_creds(
         .await
         .map_err(|_| "Connect async failed")?;
 
-    // 3. Wait for connection confirmation and DHCP
-    Timer::after(Duration::from_secs(2)).await;
+    // 3. Poll for DHCP completion (up to 15s, checking every 500ms)
+    let dhcp_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(config) = stack.config_v4() {
+            let ip = config.address.address();
+            info!("[WifiActor] Connected with IP: {}", ip);
 
-    // 4. Check if IP was obtained
-    if let Some(config) = stack.config_v4() {
-        let ip = config.address.address();
-        info!("[WifiActor] Connected with IP: {}", ip);
-
-        register_global_stack(stack);
-        notify_wifi_status(event_bus, true, Some(ip), None).await;
-        Ok(())
-    } else {
-        warn!("[WifiActor] Connected but no IP yet (DHCP may still in progress)");
-        // Clean up failed connection
-        let _ = controller.disconnect_async().await;
-        Err("No IP assigned")
+            register_global_stack(stack);
+            notify_wifi_status(event_bus, true, Some(ip), None).await;
+            return Ok(());
+        }
+        if Instant::now() >= dhcp_deadline {
+            break;
+        }
+        Timer::after(Duration::from_millis(500)).await;
     }
+
+    warn!("[WifiActor] DHCP timeout after 15s, disconnecting");
+    let _ = controller.disconnect_async().await;
+    Err("DHCP timeout")
 }
 
 /// 发起 WiFi 凭据请求（非阻塞）
@@ -519,6 +522,21 @@ async fn request_wifi_credentials(event_bus: &'static EventBus) -> Result<u8, &'
 }
 
 // ========== 状态监控与通知 ==========
+
+/// 公开的 WiFi 连接状态检查（供其他 Actor 使用）
+pub fn is_wifi_connected() -> bool {
+    unsafe {
+        STACK_REF
+            .and_then(|s| {
+                if s.is_link_up() && s.is_config_up() {
+                    Some(true)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(false)
+    }
+}
 
 /// 检查当前连接状态
 #[inline]

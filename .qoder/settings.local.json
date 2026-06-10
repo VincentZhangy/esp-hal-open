@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(ls examples/vlor/vlor-irrigation-esp32/ 2>/dev/null || echo \"Directory not in git repo root\")",
+      "Bash(grep -r \"select3\\\\|select4\" ~/.cargo/registry/src/*/embassy-futures-*/src/ 2>/dev/null | head -20; echo \"---\"; grep \"embassy-futures\" /home/vlor/projects/rust_projects/esp-hal-open/examples/vlor/vlor-irrigation-esp32/Cargo.toml 2>/dev/null || grep \"embassy-futures\" /home/vlor/projects/rust_projects/esp-hal-open/Cargo.toml 2>/dev/null | head -5)",
+      "Bash(find /home/vlor/projects/rust_projects/esp-hal-open -name \"Cargo.toml\" -path \"*vlor-irrigation*\" | head -3)",
+      "Bash(find ~/.cargo/registry/src -path \"*/embassy-futures-0.1*/select.rs\" -exec grep -n \"pub fn select3\\\\|pub async fn select3\\\\|pub fn select4\" {} + 2>/dev/null; find ~/.cargo/registry/src -path \"*/embassy-futures-*/select.rs\" | head -3)",
+      "Read(//home/vlor/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/embassy-futures-0.1.2/src/**)",
+      "Bash(grep -n \"pub enum Either3\\\\|pub enum Either4\\\\|First\\\\|Second\\\\|Third\\\\|Fourth\" /home/vlor/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/embassy-futures-0.1.2/src/select.rs | head -20)",
+      "Bash(grep -n \"pub use\\\\|pub mod\\\\|Either3\" /home/vlor/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/embassy-futures-0.1.2/src/lib.rs /home/vlor/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/embassy-futures-0.1.2/src/select.rs 2>/dev/null | head -20)",
+      "Bash(grep:*)",
+      "Bash(cd /home/vlor/projects/rust_projects/esp-hal-open/examples/vlor/vlor-irrigation-esp32 && cargo check --release 2>&1 | tail -40)",
+      "Bash(cargo check --release 2>&1 | tail -50)",
+      "Bash(cargo check:*)",
+      "Bash(cat /home/vlor/projects/rust_projects/esp-hal-open/examples/vlor/vlor-irrigation-esp32/.cargo/config.toml 2>/dev/null || cat /home/vlor/projects/rust_projects/esp-hal-open/.cargo/config.toml 2>/dev/null)",
+      "Bash(grep -A5 \"\\\\[features\\\\]\\\\|default\\\\|esp32s3\" /home/vlor/projects/rust_projects/esp-hal-open/examples/vlor/vlor-irrigation-esp32/Cargo.toml | head -20)",
+      "Bash(cargo check --features esp32s3 --target xtensa-esp32s3-none-elf 2>&1 | tail -30)",
+      "Bash(cat /home/vlor/projects/rust_projects/esp-hal-open/examples/vlor/vlor-irrigation-esp32/rust-toolchain.toml 2>/dev/null || cat /home/vlor/projects/rust_projects/esp-hal-open/rust-toolchain.toml 2>/dev/null)"
+    ]
+  }
+}

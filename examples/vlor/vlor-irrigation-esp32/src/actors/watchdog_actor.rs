@@ -135,7 +135,6 @@ async fn watchdog_actor_task(
     let mut last_mqtt_connected_at: Option<Instant> = None; // 最后成功连接时间
     let mut error_state_count: u32 = 0; // 连续错误状态计数
     let mut current_mode: DeviceMode = DeviceMode::Booting; // 当前设备模式
-    let mut last_feed_at: Instant = Instant::now(); // 最后喂狗时间
     let boot_start = Instant::now(); // 启动时间
     let mut provision_or_ota_start: Option<Instant> = None; // 进入配网/升级模式的时间
 
@@ -334,8 +333,6 @@ async fn watchdog_actor_task(
                 // ---------- 喂狗 ----------
                 if should_feed {
                     rwdt.feed();
-
-                    last_feed_at = now;
 
                     debug!("[WatchdogActor] Fed watchdog (reason: {})", reason);
                 } else {

@@ -17,6 +17,7 @@
 use crate::actor_core::actor_system::Actor;
 use crate::actor_core::events::{CameraState, EventBus, EventPayload, EventReceiver};
 use crate::actor_core::topics::Topic;
+use crate::actors::{mqtt_actor, wifi_actor};
 use crate::websocket_client::{WebSocketClient, WebSocketConfig, WebSocketError, WebSocketState, ControlEvent};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
@@ -265,6 +266,12 @@ async fn websocket_actor_task(
                             }
 
                             // 发送帧数据
+                            // 方案6：MQTT 感知的流量控制 - MQTT 断开时降低 WS 发送频率
+                            if !mqtt_actor::MQTT_CONNECTED.load(core::sync::atomic::Ordering::Relaxed) {
+                                // MQTT 断开，延迟发送以减少 WiFi 带宽竞争
+                                Timer::after(Duration::from_millis(100)).await;
+                            }
+
                             let frame_timeout =
                                 Duration::from_secs(config.frame_send_timeout_secs as u64);
                             if let Some(ref mut client) = ws_client {
@@ -388,6 +395,15 @@ async fn websocket_actor_task(
                                     }
                                 }
                             }
+
+                            // 方案3+4：发送后主动 yield，给 MQTT 任务调度窗口
+                            // MQTT 断开时延长等待，让 MQTT 优先恢复连接
+                            let yield_ms = if mqtt_actor::MQTT_CONNECTED.load(core::sync::atomic::Ordering::Relaxed) {
+                                10  // 正常：短暂 yield
+                            } else {
+                                50  // MQTT 断开：更长 yield，给 MQTT 更多调度机会
+                            };
+                            Timer::after(Duration::from_millis(yield_ms)).await;
                         }
                     }
 
@@ -530,6 +546,17 @@ async fn websocket_actor_task(
                         disconnected_since = Some(Instant::now());
                     }
 
+                    // WiFi 未连接时跳过 WS 重连，避免无效 TCP 连接尝试
+                    if !wifi_actor::is_wifi_connected() {
+                        continue;
+                    }
+
+                    // MQTT 未连接时跳过 WS 重连，让控制面（MQTT）优先恢复
+                    // 避免 TCP 连接风暴：WS 和 MQTT 同时重连竞争 WiFi 带宽
+                    if !mqtt_actor::MQTT_CONNECTED.load(core::sync::atomic::Ordering::Relaxed) {
+                        continue;
+                    }
+
                     // 尝试重连
                     if let Some(s) = stack.take() {
                         let mut client = WebSocketClient::new(s, config.clone());
@@ -567,8 +594,9 @@ async fn websocket_actor_task(
                                     "[WebSocketActor] Next reconnect in {:?}",
                                     reconnect_delay
                                 );
-                                // 等待退避时间
-                                Timer::after(reconnect_delay).await;
+                                // 等待退避时间（含随机抖动，避免多设备同步重连）
+                                let jitter_ms = (embassy_time::Instant::now().as_ticks() as u64) % 500;
+                                Timer::after(reconnect_delay + Duration::from_millis(jitter_ms)).await;
                             }
                         }
                     }

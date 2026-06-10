@@ -24,7 +24,6 @@ use crate::actor_core::topics::{Subscriber, Topic};
 use crate::camera::ov2640::{CameraCapture, Ov2640, Ov2640Config};
 use crate::camera::sccb::Sccb;
 use crate::websocket_client::{WebSocketState, get_ws_state};
-use alloc::vec::Vec;
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_time::{Duration, Instant, Timer};
@@ -158,6 +157,7 @@ async fn camera_actor_task(
 
     const MAX_ERRORS: u32 = 3;
     const ERROR_RECOVERY_DELAY: Duration = Duration::from_secs(2);
+    const MAX_FPS: u64 = 2; // 方案2：硬上限 2 FPS，给 MQTT 留出带宽窗口
 
     loop {
         match select(receiver.recv(), Timer::after(Duration::from_millis(50))).await {
@@ -425,11 +425,9 @@ async fn camera_actor_task(
                     0 // 不跳帧
                 };
 
-                // MQTT 断开时也强制跳帧，释放资源给 MQTT 重连
-                let mqtt_frame_skip = if mqtt_connected { 0 } else { 2 }; // MQTT 断开时至少每 3 帧发 1 帧
-
-                // 取两者中较大的跳帧值
-                let effective_skip = ws_frame_skip.max(mqtt_frame_skip);
+                // MQTT 断开时的降速由 FPS 控制处理（降低实际捕获率，而非假跳帧）
+                // 此处仅保留 WS 背压跳帧
+                let effective_skip = ws_frame_skip;
                 dynamic_frame_skip = effective_skip;
 
                 if effective_skip > 0 {
@@ -439,8 +437,8 @@ async fn camera_actor_task(
                     if frame_skip_counter <= effective_skip {
                         // 跳过当前帧（消费 DMA 数据但不发布）
                         debug!(
-                            "[CameraActor] Dynamic frame skip: skip_counter={}, effective_skip={}, ws_skip={}, mqtt_skip={}",
-                            frame_skip_counter, effective_skip, ws_frame_skip, mqtt_frame_skip
+                            "[CameraActor] Dynamic frame skip: skip_counter={}, effective_skip={}, ws_skip={}",
+                            frame_skip_counter, effective_skip, ws_frame_skip
                         );
                         match ov2640
                             .capture_frame_only(&mut camera_capture, frame_counter.wrapping_add(1))
@@ -463,13 +461,18 @@ async fn camera_actor_task(
                     }
                 }
 
-                // ---------- FPS 控制 ----------
+                // ---------- FPS 控制（MQTT 断开时自动降速 + 方案2：MAX_FPS 硬上限）----------
                 if let Some(last) = last_capture_at {
                     let elapsed = Instant::now() - last;
 
-                    let fps = current_config.fps_target.max(1) as u64;
-
-                    let target_interval = Duration::from_millis(1000 / fps);
+                    let base_fps = current_config.fps_target.max(1) as u64;
+                    // 方案2：无论配置如何，帧率不超过 MAX_FPS
+                    let capped_fps = base_fps.min(MAX_FPS);
+                    let target_interval = if mqtt_connected {
+                        Duration::from_millis(1000 / capped_fps)
+                    } else {
+                        Duration::from_millis(2000) // 约 0.5 FPS
+                    };
 
                     if elapsed < target_interval {
                         Timer::after(target_interval - elapsed).await;
